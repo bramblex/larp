@@ -71,7 +71,10 @@ const MAX_FRAME_DIM: u32 = 4096;
 const FLAG_KEEP_ALIVE_ALWAYS: u32 = 1 << 0;
 const FLAG_FLIP_Y: u32 = 1 << 1;
 const FLAG_HIJACK_INPUT: u32 = 1 << 2;
+const FLAG_HUB_READY: u32 = 1 << 3;
 const HIJACK_LEASE_MS: u64 = 350;
+const RT_ACTIVE_LEASE_MS: u64 = 350;
+const HUB_READY_LEASE_MS: u64 = 1_500;
 
 /// Fast-path gate checked on every `title_groups` call.
 /// Starts `true` so the first call initializes config from disk; drops to `false`
@@ -679,17 +682,23 @@ impl PhoneStreamState {
             return false;
         };
 
-        if hdr1.frame_seq == 0 {
-            self.last_frame_seq = 0;
-            self.last_activity = None;
-            let keep_hijack = (hdr1.flags & FLAG_HIJACK_INPUT) != 0;
-            larp_core::set_phone_input_hijack(keep_hijack, HIJACK_LEASE_MS);
-            return false;
-        }
-
         if hdr1.heartbeat_ms != self.last_heartbeat_ms {
             self.last_heartbeat_ms = hdr1.heartbeat_ms;
             self.last_activity = Some(Instant::now());
+        }
+
+        let hub_alive = self
+            .last_activity
+            .map(|t| t.elapsed() <= Duration::from_millis(HUB_READY_LEASE_MS))
+            .unwrap_or(false);
+        let hub_ready = (hdr1.flags & FLAG_HUB_READY) != 0 && (hub_alive || (hdr1.flags & FLAG_KEEP_ALIVE_ALWAYS) != 0);
+        larp_core::set_phone_hub_ready(hub_ready, HUB_READY_LEASE_MS);
+
+        if hdr1.frame_seq == 0 {
+            self.last_frame_seq = 0;
+            let keep_hijack = (hdr1.flags & FLAG_HIJACK_INPUT) != 0;
+            larp_core::set_phone_input_hijack(keep_hijack, HIJACK_LEASE_MS);
+            return false;
         }
 
         if hdr1.frame_seq != self.last_frame_seq {
@@ -734,6 +743,7 @@ impl PhoneStreamState {
                 .unwrap_or(true);
             if stale {
                 larp_core::set_phone_input_hijack(false, 0);
+                larp_core::set_phone_hub_ready(false, 0);
                 self.maybe_drop_stale_mapping(cfg);
                 return false;
             }
@@ -755,6 +765,7 @@ impl PhoneStreamState {
     }
 
     fn publish_rt_hit(&mut self, now_ms: u64, width: u32, height: u32, format: u32) {
+        larp_core::set_phone_rt_active(RT_ACTIVE_LEASE_MS);
         if self.status_shm.is_none() && !self.status_init_attempted {
             self.status_init_attempted = true;
             self.status_shm = create_status_mapping(DEFAULT_STATUS_SHM_NAME);

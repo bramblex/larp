@@ -36,6 +36,9 @@ pub static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock:
 
 static PHONE_HIJACK_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 static PHONE_HIJACK_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHONE_ENTER_PREEMPT_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHONE_RT_ACTIVE_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHONE_HUB_READY_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn phone_hijack_now_ms() -> u64 {
     PHONE_HIJACK_START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
@@ -46,10 +49,49 @@ fn phone_hijack_now_ms() -> u64 {
 pub fn set_phone_input_hijack(active: bool, lease_ms: u64) {
     let until = if active { phone_hijack_now_ms().saturating_add(lease_ms) } else { 0 };
     PHONE_HIJACK_UNTIL_MS.store(until, std::sync::atomic::Ordering::Relaxed);
+    if active {
+        PHONE_ENTER_PREEMPT_UNTIL_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
-/// Returns true while the in-game phone app requests exclusive D-Pad / ABXY input.
-pub fn phone_input_hijacked() -> bool {
-    let until = PHONE_HIJACK_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed);
+/// Grants a short pre-emptive hijack lease on the 0th frame of the Phone Hub enter key
+/// (`RB` / `E`) so that pressing enter never leaks into the game before the first SHM frame arrives.
+pub fn set_phone_enter_preempt(lease_ms: u64) {
+    let until = if lease_ms > 0 { phone_hijack_now_ms().saturating_add(lease_ms) } else { 0 };
+    PHONE_ENTER_PREEMPT_UNTIL_MS.store(until, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Marks the in-game phone Render Target as actively rendering for `lease_ms`.
+pub fn set_phone_rt_active(lease_ms: u64) {
+    let until = if lease_ms > 0 { phone_hijack_now_ms().saturating_add(lease_ms) } else { 0 };
+    PHONE_RT_ACTIVE_UNTIL_MS.store(until, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Marks an external Phone Hub host as alive and ready to accept the enter key.
+pub fn set_phone_hub_ready(ready: bool, lease_ms: u64) {
+    let until = if ready { phone_hijack_now_ms().saturating_add(lease_ms) } else { 0 };
+    PHONE_HUB_READY_UNTIL_MS.store(until, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns true while the in-game phone Render Target is actively rendering.
+pub fn phone_rt_active() -> bool {
+    let until = PHONE_RT_ACTIVE_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed);
     until != 0 && phone_hijack_now_ms() < until
+}
+
+/// Returns true while an external Phone Hub host is alive and waiting for entry.
+pub fn phone_hub_ready() -> bool {
+    let until = PHONE_HUB_READY_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed);
+    until != 0 && phone_hijack_now_ms() < until
+}
+
+/// Returns true while the in-game phone app requests exclusive phone key/button input.
+pub fn phone_input_hijacked() -> bool {
+    let now = phone_hijack_now_ms();
+    let until = PHONE_HIJACK_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if until != 0 && now < until {
+        return true;
+    }
+    let preempt = PHONE_ENTER_PREEMPT_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed);
+    preempt != 0 && now < preempt
 }

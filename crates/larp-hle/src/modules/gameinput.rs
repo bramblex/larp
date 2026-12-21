@@ -341,6 +341,60 @@ const DEVICES: usize = PADS + 2;
 const HISTORY: usize = 32;
 const POLL: Duration = Duration::from_millis(8);
 
+/// Pad buttons exclusively masked while Phone Hub is active (LT/RT and analog sticks pass through).
+const PHONE_HIJACK_PAD_MASK: u32 =
+    A | B | X | Y | UP | DOWN | LEFT | RIGHT | LEFT_SHOULDER | RIGHT_SHOULDER;
+const PHONE_ENTER_PREEMPT_LEASE_MS: u64 = 260;
+
+/// Keyboard virtual keys exclusively masked while Phone Hub is active (1:1 aligned with gamepad).
+const fn is_phone_hijack_vk(vk: u8) -> bool {
+    matches!(
+        vk,
+        0x26 /* Up */
+            | 0x28 /* Down */
+            | 0x25 /* Left */
+            | 0x27 /* Right */
+            | 0x0D /* Enter -> A */
+            | 0x08 /* Backspace -> B */
+            | b'X' /* X */
+            | b'Y' /* Y */
+            | b'Q' /* LB */
+            | b'E' /* RB */
+    )
+}
+
+static PHONE_PREV_ENTER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn filter_phone_hub_input(pads: &mut [Option<PadState>; PADS], keys: &mut Vec<KeyState>) {
+    let rb_held = pads
+        .iter()
+        .flatten()
+        .any(|p| (p.buttons & RIGHT_SHOULDER) != 0 && (p.buttons & LEFT_SHOULDER) == 0);
+    let key_mod_held = keys
+        .iter()
+        .any(|k| matches!(k.virtual_key, 0x11 | 0x12 | 0xA2 | 0xA3 | 0xA4 | 0xA5 | b'Q'));
+    let e_held = !key_mod_held && keys.iter().any(|k| k.virtual_key == b'E');
+    let enter_held = rb_held || e_held;
+    let prev_enter = PHONE_PREV_ENTER_HELD.swap(enter_held, Ordering::Relaxed);
+
+    if !larp_core::phone_input_hijacked()
+        && enter_held
+        && !prev_enter
+        && larp_core::phone_rt_active()
+        && larp_core::phone_hub_ready()
+    {
+        // Pre-swallow the 0th frame of RB/E so entering Phone Hub never leaks into the game.
+        larp_core::set_phone_enter_preempt(PHONE_ENTER_PREEMPT_LEASE_MS);
+    }
+
+    if larp_core::phone_input_hijacked() {
+        for pad in pads.iter_mut().flatten() {
+            pad.buttons &= !PHONE_HIJACK_PAD_MASK;
+        }
+        keys.retain(|k| !is_phone_hijack_vk(k.virtual_key));
+    }
+}
+
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
 const FALLBACK_BUTTONS: [(u8, u32); 14] = [
@@ -1501,8 +1555,12 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
-        } else if !keys.is_empty() {
-            mouse::note_kbm_activity();
+            PHONE_PREV_ENTER_HELD.store(false, Ordering::Relaxed);
+        } else {
+            filter_phone_hub_input(&mut pads, &mut keys);
+            if !keys.is_empty() {
+                mouse::note_kbm_activity();
+            }
         }
         if !keys.is_empty() {
             note_input(LastInput::KeyboardMouse);
@@ -2260,7 +2318,13 @@ extern "system" fn reading_device(this: *const Reading, out: *mut *const Device)
 }
 extern "system" fn key_count(this: *const Reading) -> u32 {
     match &reading(this).value {
-        Value::Keys(keys) => keys.len() as u32,
+        Value::Keys(keys) => {
+            if larp_core::phone_input_hijacked() {
+                keys.iter().filter(|k| !is_phone_hijack_vk(k.virtual_key)).count() as u32
+            } else {
+                keys.len() as u32
+            }
+        }
         Value::Pad(_) => 0,
     }
 }
@@ -2270,6 +2334,18 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
     };
     if out.is_null() {
         return 0;
+    }
+    if larp_core::phone_input_hijacked() {
+        let mut written = 0usize;
+        for k in keys.iter().filter(|k| !is_phone_hijack_vk(k.virtual_key)) {
+            if written >= count as usize {
+                break;
+            }
+            // SAFETY: the title passes room for `count` keys.
+            unsafe { out.add(written).write(*k) };
+            written += 1;
+        }
+        return written as u32;
     }
     let n = keys.len().min(count as usize);
     // SAFETY: the title passes room for `count` keys.
@@ -2281,7 +2357,7 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
         Value::Pad(state) if !out.is_null() => {
             let mut filtered = *state;
             if larp_core::phone_input_hijacked() {
-                filtered.buttons &= !(A | B | X | Y | UP | DOWN | LEFT | RIGHT | LEFT_SHOULDER | RIGHT_SHOULDER);
+                filtered.buttons &= !PHONE_HIJACK_PAD_MASK;
             }
             // SAFETY: checked non-null.
             unsafe { out.write(filtered) };
@@ -2967,5 +3043,111 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod phone_hub_input_tests {
+    use super::*;
+
+    fn mk_key(vk: u8) -> KeyState {
+        KeyState { virtual_key: vk, ..Default::default() }
+    }
+
+    fn reset_phone_state() {
+        larp_core::set_phone_input_hijack(false, 0);
+        larp_core::set_phone_enter_preempt(0);
+        larp_core::set_phone_rt_active(0);
+        larp_core::set_phone_hub_ready(false, 0);
+        PHONE_PREV_ENTER_HELD.store(false, Ordering::Relaxed);
+    }
+
+    static PHONE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn phone_hijack_masks_only_10_keys_and_preserves_triggers_sticks_and_wasd() {
+        let _guard = PHONE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_phone_state();
+        larp_core::set_phone_input_hijack(true, 1_000);
+
+        let mut pads: [Option<PadState>; PADS] = [
+            Some(PadState {
+                buttons: A | B | X | Y | UP | DOWN | LEFT | RIGHT | LEFT_SHOULDER | RIGHT_SHOULDER | MENU | VIEW,
+                left_trigger: 0.75,
+                right_trigger: 0.9,
+                left_x: -0.6,
+                left_y: 0.4,
+                right_x: 0.25,
+                right_y: -0.8,
+            }),
+            None,
+            None,
+            None,
+        ];
+        let mut keys = vec![
+            mk_key(b'W'),
+            mk_key(b'A'),
+            mk_key(0x1B), // Esc
+            mk_key(0x26), // Up
+            mk_key(0x0D), // Enter
+            mk_key(0x08), // Backspace
+            mk_key(b'X'),
+            mk_key(b'Y'),
+            mk_key(b'Q'),
+            mk_key(b'E'),
+        ];
+
+        filter_phone_hub_input(&mut pads, &mut keys);
+
+        let p = pads[0].unwrap();
+        assert_eq!(p.buttons, MENU | VIEW);
+        assert_eq!(p.left_trigger, 0.75);
+        assert_eq!(p.right_trigger, 0.9);
+        assert_eq!((p.left_x, p.left_y, p.right_x, p.right_y), (-0.6, 0.4, 0.25, -0.8));
+
+        let remaining: Vec<u8> = keys.into_iter().map(|k| k.virtual_key).collect();
+        assert_eq!(remaining, vec![b'W', b'A', 0x1B]);
+        reset_phone_state();
+    }
+
+    #[test]
+    fn enter_key_preempt_swallows_frame_zero_only_when_rt_and_hub_ready() {
+        let _guard = PHONE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_phone_state();
+
+        // Hub not ready: RB and E must pass through untouched.
+        larp_core::set_phone_rt_active(1_000);
+        let mut pads: [Option<PadState>; PADS] =
+            [Some(PadState { buttons: RIGHT_SHOULDER, ..Default::default() }), None, None, None];
+        let mut keys = vec![mk_key(b'E')];
+        filter_phone_hub_input(&mut pads, &mut keys);
+        assert_eq!(pads[0].unwrap().buttons, RIGHT_SHOULDER);
+        assert_eq!(keys.len(), 1);
+        assert!(!larp_core::phone_input_hijacked());
+
+        // Release first, then enable hub ready: rising edge must be swallowed on frame 0.
+        let mut empty_pads: [Option<PadState>; PADS] = [Some(PadState::default()), None, None, None];
+        let mut empty_keys = Vec::new();
+        filter_phone_hub_input(&mut empty_pads, &mut empty_keys);
+
+        larp_core::set_phone_hub_ready(true, 1_500);
+        let mut pads2: [Option<PadState>; PADS] = [
+            Some(PadState { buttons: RIGHT_SHOULDER, right_trigger: 0.5, ..Default::default() }),
+            None,
+            None,
+            None,
+        ];
+        let mut keys2 = vec![mk_key(b'W')];
+        filter_phone_hub_input(&mut pads2, &mut keys2);
+        assert!(larp_core::phone_input_hijacked());
+        assert_eq!(pads2[0].unwrap().buttons, 0);
+        assert_eq!(pads2[0].unwrap().right_trigger, 0.5);
+        assert_eq!(keys2.len(), 1);
+
+        // Clearing main hijack while preempt is active must NOT cancel preempt prematurely.
+        larp_core::set_phone_input_hijack(false, 0);
+        assert!(larp_core::phone_input_hijacked());
+
+        reset_phone_state();
     }
 }
