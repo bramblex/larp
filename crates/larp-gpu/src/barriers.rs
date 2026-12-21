@@ -125,12 +125,12 @@ const PURE_READ_ACCESSES: u32 =
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
-const LAYOUT_GENERIC_READ: u32 = 1;
+pub(crate) const LAYOUT_GENERIC_READ: u32 = 1;
 pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -237,9 +237,9 @@ pub(crate) struct Texture {
     pub(crate) sync: [u32; 2],
     pub(crate) access: [u32; 2],
     pub(crate) layout: [u32; 2],
-    resource: *mut core::ffi::c_void,
+    pub(crate) resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
-    flags: u32,
+    pub(crate) flags: u32,
 }
 
 /// Both layouts allow shader reads, but only the direct one allows depth reads.
@@ -1981,6 +1981,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             } else {
                 zero_textures(list, read);
             }
+            crate::phone_stream::after_title_barriers(&list.list7, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }

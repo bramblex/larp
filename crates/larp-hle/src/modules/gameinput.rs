@@ -2279,8 +2279,12 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
+            let mut filtered = *state;
+            if larp_core::phone_input_hijacked() {
+                filtered.buttons &= !(A | B | X | Y | UP | DOWN | LEFT | RIGHT | LEFT_SHOULDER | RIGHT_SHOULDER);
+            }
             // SAFETY: checked non-null.
-            unsafe { out.write(*state) };
+            unsafe { out.write(filtered) };
             true
         }
         _ => false,

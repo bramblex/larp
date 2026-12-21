@@ -33,3 +33,23 @@ pub use policy::{PolicyError, ensure_outside_repo};
 
 /// Native ultrawide output selected and verified by the runner before GPU startup.
 pub static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+static PHONE_HIJACK_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static PHONE_HIJACK_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn phone_hijack_now_ms() -> u64 {
+    PHONE_HIJACK_START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Extends or clears the in-game phone input hijack lease (auto-expires after `lease_ms`
+/// if the phone Render Target stops rendering, preventing stuck controls).
+pub fn set_phone_input_hijack(active: bool, lease_ms: u64) {
+    let until = if active { phone_hijack_now_ms().saturating_add(lease_ms) } else { 0 };
+    PHONE_HIJACK_UNTIL_MS.store(until, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns true while the in-game phone app requests exclusive D-Pad / ABXY input.
+pub fn phone_input_hijacked() -> bool {
+    let until = PHONE_HIJACK_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed);
+    until != 0 && phone_hijack_now_ms() < until
+}
