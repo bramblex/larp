@@ -74,6 +74,10 @@ const FLAG_HIJACK_INPUT: u32 = 1 << 2;
 const FLAG_HUB_READY: u32 = 1 << 3;
 /// Writer marks odd `frame_seq` during pixel copy and even `frame_seq` (>= 2) when stable.
 const FLAG_SEQLOCK: u32 = 1 << 4;
+/// Mapping uses a 3-slot lock-free triple buffer (`+44` slot_stride, `+48` latest_slot, `+52` reading_slot).
+const FLAG_TRIPLE_BUFFER: u32 = 1 << 5;
+const TRIPLE_BUFFER_SLOTS: usize = 3;
+const SLOT_NONE: u32 = u32::MAX;
 const HIJACK_LEASE_MS: u64 = 350;
 const RT_ACTIVE_LEASE_MS: u64 = 350;
 const HUB_READY_LEASE_MS: u64 = 1_500;
@@ -167,6 +171,23 @@ struct ShmHeader {
     frame_seq: u64,
     heartbeat_ms: u64,
     flags: u32,
+    slot_stride: u32,
+}
+
+enum ActiveShmFrame {
+    /// Zero-copy pinned triple-buffer slot inside `self.shm`.
+    /// Caller MUST call `release_triple_slot()` once pixels have been packed into D3D12 upload memory.
+    TriplePinned {
+        offset: usize,
+        len: usize,
+        width: u32,
+        height: u32,
+        stride: u32,
+        pixel_format: SrcPixelFormat,
+        flags: u32,
+    },
+    /// Legacy single-buffer fallback (reads from `self.cached`).
+    LegacyCached,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -200,8 +221,9 @@ impl Drop for UploadSlot {
 
 struct ShmMapping {
     handle: windows_sys::Win32::Foundation::HANDLE,
-    ptr: *const u8,
+    ptr: *mut u8,
     size: usize,
+    writable: bool,
 }
 
 // SAFETY: `ShmMapping` is only accessed while holding `STATE` mutex.
@@ -210,15 +232,21 @@ unsafe impl Send for ShmMapping {}
 impl Drop for ShmMapping {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            if self.writable && self.size >= SHM_HEADER_SIZE {
+                // Ensure we never leave a stale `reading_slot` pinned on unmap.
+                unsafe {
+                    (&*self.ptr.add(52).cast::<AtomicU32>()).store(SLOT_NONE, Ordering::Release);
+                }
+            }
             // SAFETY: `ptr` came from `MapViewOfFile`.
             unsafe {
                 windows_sys::Win32::System::Memory::UnmapViewOfFile(
                     windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
-                        Value: self.ptr as *mut core::ffi::c_void,
+                        Value: self.ptr.cast::<core::ffi::c_void>(),
                     },
                 );
             }
-            self.ptr = std::ptr::null();
+            self.ptr = std::ptr::null_mut();
         }
         if !self.handle.is_null() {
             // SAFETY: `handle` came from `OpenFileMappingW`.
@@ -549,23 +577,26 @@ impl PhoneStreamState {
         }
 
         // Pull / refresh frame source before touching GPU upload ring.
-        match cfg.mode {
+        let active_shm = match cfg.mode {
             StreamMode::Off => return false,
-            StreamMode::Shm => {
-                if !self.poll_shm(cfg, now_ms) {
-                    return false;
-                }
-            }
+            StreamMode::Shm => match self.poll_shm(cfg, now_ms) {
+                Some(f) => Some(f),
+                None => return false,
+            },
             StreamMode::Test => {
                 self.test_frame_counter = self.test_frame_counter.wrapping_add(1);
+                None
             }
-        }
+        };
 
         let Some(slot_idx) = self.acquire_upload_slot(&host.device, total_bytes) else {
+            if matches!(active_shm, Some(ActiveShmFrame::TriplePinned { .. })) {
+                self.release_triple_slot();
+            }
             return false;
         };
 
-        // Write pixels into mapped upload slot.
+        // Write pixels directly into mapped D3D12 upload slot (zero intermediate CPU copy for triple-buffer).
         {
             let slot = &self.upload_ring[slot_idx];
             // SAFETY: `slot.mapped` is valid for `slot.capacity >= total_bytes` bytes.
@@ -574,26 +605,60 @@ impl PhoneStreamState {
                 StreamMode::Test => {
                     write_test_pattern(dst_buf, dst_w, dst_h, dst_row_pitch, dst_kind, self.test_frame_counter);
                 }
-                StreamMode::Shm => {
-                    let Some(frame) = self.cached.as_ref() else {
-                        return false;
-                    };
-                    let flip_y = cfg.flip_y ^ ((frame.flags & FLAG_FLIP_Y) != 0);
-                    pack_frame(
-                        &frame.pixels,
-                        frame.width,
-                        frame.height,
-                        frame.stride as usize,
-                        frame.pixel_format,
-                        dst_buf,
-                        dst_w,
-                        dst_h,
-                        dst_row_pitch,
-                        dst_kind,
-                        cfg.scale_mode,
-                        flip_y,
-                    );
-                }
+                StreamMode::Shm => match active_shm {
+                    Some(ActiveShmFrame::TriplePinned {
+                        offset,
+                        len,
+                        width,
+                        height,
+                        stride,
+                        pixel_format,
+                        flags,
+                    }) => {
+                        let Some(mapping) = self.shm.as_ref() else {
+                            return false;
+                        };
+                        let flip_y = cfg.flip_y ^ ((flags & FLAG_FLIP_Y) != 0);
+                        // SAFETY: slot is exclusively pinned via `reading_slot`, and `offset + len <= mapping.size` was validated.
+                        let src_pixels = unsafe { std::slice::from_raw_parts(mapping.ptr.add(offset), len) };
+                        pack_frame(
+                            src_pixels,
+                            width,
+                            height,
+                            stride as usize,
+                            pixel_format,
+                            dst_buf,
+                            dst_w,
+                            dst_h,
+                            dst_row_pitch,
+                            dst_kind,
+                            cfg.scale_mode,
+                            flip_y,
+                        );
+                        self.release_triple_slot();
+                    }
+                    Some(ActiveShmFrame::LegacyCached) => {
+                        let Some(frame) = self.cached.as_ref() else {
+                            return false;
+                        };
+                        let flip_y = cfg.flip_y ^ ((frame.flags & FLAG_FLIP_Y) != 0);
+                        pack_frame(
+                            &frame.pixels,
+                            frame.width,
+                            frame.height,
+                            frame.stride as usize,
+                            frame.pixel_format,
+                            dst_buf,
+                            dst_w,
+                            dst_h,
+                            dst_row_pitch,
+                            dst_kind,
+                            cfg.scale_mode,
+                            flip_y,
+                        );
+                    }
+                    None => return false,
+                },
                 StreamMode::Off => return false,
             }
         }
@@ -667,23 +732,32 @@ impl PhoneStreamState {
         Some(idx)
     }
 
-    fn poll_shm(&mut self, cfg: &Config, now_ms: u64) -> bool {
+    fn release_triple_slot(&self) {
+        if let Some(mapping) = self.shm.as_ref() {
+            if mapping.writable && mapping.size >= SHM_HEADER_SIZE {
+                // SAFETY: offset 52 is 4-byte aligned within the 64-byte header.
+                unsafe {
+                    (&*mapping.ptr.add(52).cast::<AtomicU32>()).store(SLOT_NONE, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    fn poll_shm(&mut self, cfg: &Config, now_ms: u64) -> Option<ActiveShmFrame> {
         if self.shm.is_none() {
             if now_ms.saturating_sub(self.last_shm_open_try_ms) < SHM_RETRY_INTERVAL_MS {
-                return false;
+                return None;
             }
             self.last_shm_open_try_ms = now_ms;
             self.shm = open_shm_mapping(&cfg.shm_name);
         }
 
-        let Some(mapping) = self.shm.as_ref() else {
-            return false;
-        };
+        let mapping = self.shm.as_ref()?;
 
         let Some(hdr1) = read_shm_header(mapping.ptr, mapping.size) else {
             // Invalid header; if stale for a while, drop handle so a recreated mapping is picked up.
             self.maybe_drop_stale_mapping(cfg);
-            return false;
+            return None;
         };
 
         if hdr1.heartbeat_ms != self.last_heartbeat_ms {
@@ -702,9 +776,81 @@ impl PhoneStreamState {
             self.last_frame_seq = 0;
             let keep_hijack = (hdr1.flags & FLAG_HIJACK_INPUT) != 0;
             larp_core::set_phone_input_hijack(keep_hijack, HIJACK_LEASE_MS);
-            return false;
+            return None;
         }
 
+        // Fast zero-copy lock-free triple-buffer path.
+        if (hdr1.flags & FLAG_TRIPLE_BUFFER) != 0 && mapping.writable {
+            let payload_len = (hdr1.stride as usize).saturating_mul(hdr1.height as usize);
+            let slot_stride = hdr1.slot_stride as usize;
+            let needed = SHM_HEADER_SIZE.saturating_add(slot_stride.saturating_mul(TRIPLE_BUFFER_SLOTS));
+            if slot_stride < payload_len || needed > mapping.size {
+                return None;
+            }
+
+            // Acquire-Verify loop: pin `latest_slot` into `reading_slot` with SeqCst ordering.
+            // SAFETY: offsets 48 and 52 are 4-byte aligned within the 64-byte header.
+            let latest_atomic = unsafe { &*mapping.ptr.add(48).cast::<AtomicU32>() };
+            let reading_atomic = unsafe { &*mapping.ptr.add(52).cast::<AtomicU32>() };
+            let mut pinned = SLOT_NONE;
+            for _ in 0..4 {
+                let cand = latest_atomic.load(Ordering::Acquire);
+                if cand >= TRIPLE_BUFFER_SLOTS as u32 {
+                    reading_atomic.store(SLOT_NONE, Ordering::Release);
+                    return None;
+                }
+                reading_atomic.store(cand, Ordering::SeqCst);
+                if latest_atomic.load(Ordering::Acquire) == cand {
+                    pinned = cand;
+                    break;
+                }
+            }
+            if pinned == SLOT_NONE {
+                reading_atomic.store(SLOT_NONE, Ordering::Release);
+                return None;
+            }
+
+            let seq_now = read_shm_frame_seq(mapping.ptr);
+            if seq_now == 0 {
+                reading_atomic.store(SLOT_NONE, Ordering::Release);
+                self.last_frame_seq = 0;
+                let keep_hijack = (hdr1.flags & FLAG_HIJACK_INPUT) != 0;
+                larp_core::set_phone_input_hijack(keep_hijack, HIJACK_LEASE_MS);
+                return None;
+            }
+            if seq_now != self.last_frame_seq {
+                self.last_frame_seq = seq_now;
+                self.last_activity = Some(Instant::now());
+            }
+
+            if cfg.stale_timeout_ms > 0 && (hdr1.flags & FLAG_KEEP_ALIVE_ALWAYS) == 0 {
+                let stale = self
+                    .last_activity
+                    .map(|t| t.elapsed() > Duration::from_millis(cfg.stale_timeout_ms))
+                    .unwrap_or(true);
+                if stale {
+                    reading_atomic.store(SLOT_NONE, Ordering::Release);
+                    larp_core::set_phone_input_hijack(false, 0);
+                    larp_core::set_phone_hub_ready(false, 0);
+                    self.maybe_drop_stale_mapping(cfg);
+                    return None;
+                }
+            }
+
+            let want_hijack = (hdr1.flags & FLAG_HIJACK_INPUT) != 0;
+            larp_core::set_phone_input_hijack(want_hijack, HIJACK_LEASE_MS);
+            return Some(ActiveShmFrame::TriplePinned {
+                offset: SHM_HEADER_SIZE + (pinned as usize) * slot_stride,
+                len: payload_len,
+                width: hdr1.width,
+                height: hdr1.height,
+                stride: hdr1.stride,
+                pixel_format: hdr1.pixel_format,
+                flags: hdr1.flags,
+            });
+        }
+
+        // Legacy single-buffer compatibility path (with scratch buffer + seqlock support).
         let writer_in_progress = (hdr1.flags & FLAG_SEQLOCK) != 0 && (hdr1.frame_seq & 1) != 0;
         if !writer_in_progress && hdr1.frame_seq != self.last_frame_seq {
             let payload_len = (hdr1.stride as usize).saturating_mul(hdr1.height as usize);
@@ -734,13 +880,11 @@ impl PhoneStreamState {
                         pixels: next_pixels,
                     });
                 }
-                // On a torn read (`seq_after != hdr1.frame_seq`), keep `self.cached` intact so we
-                // never flash a frame of the native phone UI.
             }
         }
 
         if self.cached.is_none() {
-            return false;
+            return None;
         }
 
         if cfg.stale_timeout_ms > 0 && (hdr1.flags & FLAG_KEEP_ALIVE_ALWAYS) == 0 {
@@ -752,13 +896,13 @@ impl PhoneStreamState {
                 larp_core::set_phone_input_hijack(false, 0);
                 larp_core::set_phone_hub_ready(false, 0);
                 self.maybe_drop_stale_mapping(cfg);
-                return false;
+                return None;
             }
         }
 
         let want_hijack = (hdr1.flags & FLAG_HIJACK_INPUT) != 0;
         larp_core::set_phone_input_hijack(want_hijack, HIJACK_LEASE_MS);
-        true
+        Some(ActiveShmFrame::LegacyCached)
     }
 
     fn maybe_drop_stale_mapping(&mut self, cfg: &Config) {
@@ -947,20 +1091,28 @@ fn encode_status_block(rt_hit_seq: u64, uptime_ms: u64, width: u32, height: u32,
 fn open_shm_mapping(name: &str) -> Option<ShmMapping> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Memory::{
-        FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery,
+        FILE_MAP_ALL_ACCESS, FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW,
+        UnmapViewOfFile, VirtualQuery,
     };
 
     if name.is_empty() {
         return None;
     }
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // Prefer read-write mapping so lock-free triple-buffer reader can pin `reading_slot` (+52).
+    let mut writable = true;
     // SAFETY: null-terminated UTF-16 name passed to `OpenFileMappingW`.
-    let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, wide.as_ptr()) };
+    let mut handle = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, wide.as_ptr()) };
+    if handle.is_null() {
+        writable = false;
+        handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, wide.as_ptr()) };
+    }
     if handle.is_null() {
         return None;
     }
+    let access = if writable { FILE_MAP_ALL_ACCESS } else { FILE_MAP_READ };
     // SAFETY: valid file mapping handle.
-    let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
+    let view = unsafe { MapViewOfFile(handle, access, 0, 0, 0) };
     if view.Value.is_null() {
         // SAFETY: closing handle on failed map.
         unsafe { CloseHandle(handle) };
@@ -985,7 +1137,7 @@ fn open_shm_mapping(name: &str) -> Option<ShmMapping> {
         return None;
     }
 
-    Some(ShmMapping { handle, ptr: view.Value.cast(), size })
+    Some(ShmMapping { handle, ptr: view.Value.cast(), size, writable })
 }
 
 fn read_shm_frame_seq(ptr: *const u8) -> u64 {
@@ -1006,9 +1158,11 @@ fn read_shm_header(ptr: *const u8, mapped_size: usize) -> Option<ShmHeader> {
         let seq = (&*ptr.add(24).cast::<AtomicU64>()).load(Ordering::Acquire);
         let hb = (&*ptr.add(32).cast::<AtomicU64>()).load(Ordering::Acquire);
         let flags = (&*ptr.add(40).cast::<AtomicU32>()).load(Ordering::Acquire);
+        let slot_stride = std::ptr::read_volatile(ptr.add(44).cast::<u32>());
         raw[24..32].copy_from_slice(&seq.to_le_bytes());
         raw[32..40].copy_from_slice(&hb.to_le_bytes());
         raw[40..44].copy_from_slice(&flags.to_le_bytes());
+        raw[44..48].copy_from_slice(&slot_stride.to_le_bytes());
     }
     parse_shm_header(&raw, mapped_size)
 }
@@ -1047,8 +1201,9 @@ fn parse_shm_header(raw: &[u8], mapped_size: usize) -> Option<ShmHeader> {
     let frame_seq = u64::from_le_bytes(raw[24..32].try_into().ok()?);
     let heartbeat_ms = u64::from_le_bytes(raw[32..40].try_into().ok()?);
     let flags = u32::from_le_bytes(raw[40..44].try_into().ok()?);
+    let slot_stride = u32::from_le_bytes(raw[44..48].try_into().ok()?);
 
-    Some(ShmHeader { width, height, pixel_format, stride, frame_seq, heartbeat_ms, flags })
+    Some(ShmHeader { width, height, pixel_format, stride, frame_seq, heartbeat_ms, flags, slot_stride })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1649,11 +1804,11 @@ mod tests {
         }
 
         let mut state = PhoneStreamState::default();
-        state.shm = Some(ShmMapping { handle: std::ptr::null_mut(), ptr, size });
+        state.shm = Some(ShmMapping { handle: std::ptr::null_mut(), ptr, size, writable: true });
         let cfg = Config { enabled: true, mode: StreamMode::Shm, ..Config::default() };
 
         // First stable even frame loads into `cached`.
-        assert!(state.poll_shm(&cfg, 100));
+        assert!(matches!(state.poll_shm(&cfg, 100), Some(ActiveShmFrame::LegacyCached)));
         assert_eq!(state.cached.as_ref().unwrap().pixels, vec![0xAB; 4 * 4 * 4]);
 
         // Writer marks odd sequence (3) and begins mutating pixels: reader must skip copy & keep 0xAB.
@@ -1661,7 +1816,7 @@ mod tests {
             (&*ptr.add(24).cast::<AtomicU64>()).store(3, Ordering::Release);
             std::ptr::write_bytes(ptr.add(SHM_HEADER_SIZE), 0x11, 32);
         }
-        assert!(state.poll_shm(&cfg, 120));
+        assert!(matches!(state.poll_shm(&cfg, 120), Some(ActiveShmFrame::LegacyCached)));
         assert_eq!(state.cached.as_ref().unwrap().pixels, vec![0xAB; 4 * 4 * 4]);
 
         // Writer finishes frame 4: reader atomically swaps in the new frame.
@@ -1669,10 +1824,91 @@ mod tests {
             std::ptr::write_bytes(ptr.add(SHM_HEADER_SIZE), 0xCD, 4 * 4 * 4);
             (&*ptr.add(24).cast::<AtomicU64>()).store(4, Ordering::Release);
         }
-        assert!(state.poll_shm(&cfg, 140));
+        assert!(matches!(state.poll_shm(&cfg, 140), Some(ActiveShmFrame::LegacyCached)));
         assert_eq!(state.cached.as_ref().unwrap().pixels, vec![0xCD; 4 * 4 * 4]);
 
         // Avoid UnmapViewOfFile/CloseHandle on stack-backed test pointer.
+        std::mem::forget(state.shm.take());
+    }
+
+    #[test]
+    fn triple_buffer_zero_copy_concurrent_stress_has_zero_tearing() {
+        use std::sync::Arc;
+
+        let w = 64u32;
+        let h = 64u32;
+        let stride = w * 4;
+        let payload_len = (stride * h) as usize;
+        let slot_stride = (payload_len + 63) & !63;
+        let total_bytes = SHM_HEADER_SIZE + slot_stride * TRIPLE_BUFFER_SLOTS;
+
+        let mut backing = vec![0u64; total_bytes.div_ceil(8)];
+        let ptr = backing.as_mut_ptr().cast::<u8>();
+        let size = backing.len() * 8;
+
+        let mut hdr = make_header(
+            SHM_MAGIC,
+            SHM_VERSION,
+            w,
+            h,
+            1,
+            stride,
+            0,
+            0,
+            FLAG_HUB_READY | FLAG_HIJACK_INPUT | FLAG_TRIPLE_BUFFER,
+        );
+        hdr[44..48].copy_from_slice(&(slot_stride as u32).to_le_bytes());
+        hdr[48..52].copy_from_slice(&0u32.to_le_bytes());
+        hdr[52..56].copy_from_slice(&SLOT_NONE.to_le_bytes());
+        unsafe {
+            std::ptr::copy_nonoverlapping(hdr.as_ptr(), ptr, SHM_HEADER_SIZE);
+        }
+
+        let ptr_addr = ptr as usize;
+        let done = Arc::new(AtomicBool::new(false));
+        let done_w = Arc::clone(&done);
+
+        let writer = std::thread::spawn(move || {
+            let p = ptr_addr as *mut u8;
+            let mut latest = 0u32;
+            for i in 1..=1_500u64 {
+                std::sync::atomic::fence(Ordering::SeqCst);
+                let reading = unsafe { (&*p.add(52).cast::<AtomicU32>()).load(Ordering::Acquire) };
+                let write_slot = (0..TRIPLE_BUFFER_SLOTS as u32)
+                    .find(|&s| s != latest && s != reading)
+                    .unwrap();
+                let fill = ((i % 250) + 1) as u8;
+                unsafe {
+                    std::ptr::write_bytes(p.add(SHM_HEADER_SIZE + (write_slot as usize) * slot_stride), fill, payload_len);
+                    (&*p.add(32).cast::<AtomicU64>()).store(i, Ordering::Relaxed);
+                    (&*p.add(48).cast::<AtomicU32>()).store(write_slot, Ordering::Release);
+                    (&*p.add(24).cast::<AtomicU64>()).store(i, Ordering::Release);
+                }
+                latest = write_slot;
+            }
+            done_w.store(true, Ordering::Release);
+        });
+
+        let mut state = PhoneStreamState::default();
+        state.shm = Some(ShmMapping { handle: std::ptr::null_mut(), ptr, size, writable: true });
+        let cfg = Config { enabled: true, mode: StreamMode::Shm, ..Config::default() };
+
+        let mut verified = 0usize;
+        while !done.load(Ordering::Acquire) || verified == 0 {
+            if let Some(ActiveShmFrame::TriplePinned { offset, len, .. }) = state.poll_shm(&cfg, 100) {
+                let slice = unsafe { std::slice::from_raw_parts(ptr.add(offset), len) };
+                let first = slice[0];
+                assert!(first != 0, "unexpected zero byte in pinned triple-buffer slot");
+                assert!(
+                    slice.iter().all(|&b| b == first),
+                    "tearing detected inside zero-copy pinned triple-buffer slot!"
+                );
+                state.release_triple_slot();
+                verified += 1;
+            }
+        }
+        writer.join().expect("writer thread");
+        assert!(verified > 0);
         std::mem::forget(state.shm.take());
     }
 }
