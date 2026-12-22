@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -57,7 +57,7 @@ const DEFAULT_SHM_NAME: &str = r"Local\LarpPhoneStreamFB";
 const DEFAULT_STATUS_SHM_NAME: &str = r"Local\LarpPhoneStatus";
 const DEFAULT_TARGET_WIDTH: u32 = 512;
 const DEFAULT_TARGET_HEIGHT: u32 = 1024;
-const UPLOAD_RING_SLOTS: usize = 6;
+const UPLOAD_RING_SLOTS: usize = 8;
 
 /// `LPS1` binary shared memory header size in bytes.
 pub const SHM_HEADER_SIZE: usize = 64;
@@ -72,6 +72,8 @@ const FLAG_KEEP_ALIVE_ALWAYS: u32 = 1 << 0;
 const FLAG_FLIP_Y: u32 = 1 << 1;
 const FLAG_HIJACK_INPUT: u32 = 1 << 2;
 const FLAG_HUB_READY: u32 = 1 << 3;
+/// Writer marks odd `frame_seq` during pixel copy and even `frame_seq` (>= 2) when stable.
+const FLAG_SEQLOCK: u32 = 1 << 4;
 const HIJACK_LEASE_MS: u64 = 350;
 const RT_ACTIVE_LEASE_MS: u64 = 350;
 const HUB_READY_LEASE_MS: u64 = 1_500;
@@ -286,6 +288,7 @@ struct PhoneStreamState {
     last_heartbeat_ms: u64,
     last_activity: Option<Instant>,
     cached: Option<CachedFrame>,
+    scratch_pixels: Vec<u8>,
 
     // Phone RT status telemetry (`Local\LarpPhoneStatus`)
     status_shm: Option<StatusMapping>,
@@ -316,6 +319,7 @@ impl Default for PhoneStreamState {
             last_heartbeat_ms: 0,
             last_activity: None,
             cached: None,
+            scratch_pixels: Vec::new(),
             status_shm: None,
             status_init_attempted: false,
             rt_hit_seq: 0,
@@ -701,34 +705,37 @@ impl PhoneStreamState {
             return false;
         }
 
-        if hdr1.frame_seq != self.last_frame_seq {
+        let writer_in_progress = (hdr1.flags & FLAG_SEQLOCK) != 0 && (hdr1.frame_seq & 1) != 0;
+        if !writer_in_progress && hdr1.frame_seq != self.last_frame_seq {
             let payload_len = (hdr1.stride as usize).saturating_mul(hdr1.height as usize);
             if SHM_HEADER_SIZE.saturating_add(payload_len) <= mapping.size {
-                let mut buf = self.cached.take().map(|c| c.pixels).unwrap_or_default();
-                buf.resize(payload_len, 0);
+                self.scratch_pixels.resize(payload_len, 0);
                 // SAFETY: bounds checked against `mapping.size` from `VirtualQuery`.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(mapping.ptr.add(SHM_HEADER_SIZE), buf.as_mut_ptr(), payload_len);
+                    std::ptr::copy_nonoverlapping(
+                        mapping.ptr.add(SHM_HEADER_SIZE),
+                        self.scratch_pixels.as_mut_ptr(),
+                        payload_len,
+                    );
                 }
                 std::sync::atomic::fence(Ordering::Acquire);
                 let seq_after = read_shm_frame_seq(mapping.ptr);
                 if seq_after == hdr1.frame_seq {
                     self.last_frame_seq = hdr1.frame_seq;
                     self.last_activity = Some(Instant::now());
+                    let mut next_pixels = self.cached.take().map(|c| c.pixels).unwrap_or_default();
+                    std::mem::swap(&mut next_pixels, &mut self.scratch_pixels);
                     self.cached = Some(CachedFrame {
                         width: hdr1.width,
                         height: hdr1.height,
                         pixel_format: hdr1.pixel_format,
                         stride: hdr1.stride,
                         flags: hdr1.flags,
-                        pixels: buf,
+                        pixels: next_pixels,
                     });
-                } else {
-                    // Writer was mid-update; keep previous cached frame if any by restoring vector capacity.
-                    if let Some(prev) = self.cached.as_mut() {
-                        prev.pixels = buf;
-                    }
                 }
+                // On a torn read (`seq_after != hdr1.frame_seq`), keep `self.cached` intact so we
+                // never flash a frame of the native phone UI.
             }
         }
 
@@ -982,8 +989,9 @@ fn open_shm_mapping(name: &str) -> Option<ShmMapping> {
 }
 
 fn read_shm_frame_seq(ptr: *const u8) -> u64 {
-    // SAFETY: caller ensures `ptr` is valid for at least `SHM_HEADER_SIZE` bytes; offset 24 is 8-byte aligned.
-    unsafe { std::ptr::read_volatile(ptr.add(24).cast::<u64>()) }
+    // SAFETY: caller ensures `ptr` is valid for at least `SHM_HEADER_SIZE` bytes and 8-byte aligned;
+    // offset 24 is 8-byte aligned.
+    unsafe { (&*ptr.add(24).cast::<AtomicU64>()).load(Ordering::Acquire) }
 }
 
 fn read_shm_header(ptr: *const u8, mapped_size: usize) -> Option<ShmHeader> {
@@ -991,11 +999,17 @@ fn read_shm_header(ptr: *const u8, mapped_size: usize) -> Option<ShmHeader> {
         return None;
     }
     let mut raw = [0u8; SHM_HEADER_SIZE];
-    // SAFETY: `mapped_size >= SHM_HEADER_SIZE`; copy header bytes and read `frame_seq` cleanly.
+    // SAFETY: `mapped_size >= SHM_HEADER_SIZE`; static fields (+0..+24) are immutable after creation,
+    // and dynamic fields (+24/+32/+40) are loaded atomically to prevent torn reads.
     unsafe {
-        std::ptr::copy_nonoverlapping(ptr, raw.as_mut_ptr(), SHM_HEADER_SIZE);
+        std::ptr::copy_nonoverlapping(ptr, raw.as_mut_ptr(), 24);
+        let seq = (&*ptr.add(24).cast::<AtomicU64>()).load(Ordering::Acquire);
+        let hb = (&*ptr.add(32).cast::<AtomicU64>()).load(Ordering::Acquire);
+        let flags = (&*ptr.add(40).cast::<AtomicU32>()).load(Ordering::Acquire);
+        raw[24..32].copy_from_slice(&seq.to_le_bytes());
+        raw[32..40].copy_from_slice(&hb.to_le_bytes());
+        raw[40..44].copy_from_slice(&flags.to_le_bytes());
     }
-    std::sync::atomic::fence(Ordering::Acquire);
     parse_shm_header(&raw, mapped_size)
 }
 
@@ -1609,5 +1623,56 @@ mod tests {
         write_test_pattern(&mut buf, 16, 32, 16 * 4, DstFormatKind::Rgba8, 1);
         // Top-left corner is white border
         assert_eq!(&buf[0..4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn seqlock_odd_frame_preserves_cached_frame_without_flashing() {
+        // Aligned backing buffer simulating a live LPS1 shared memory region.
+        let mut backing = vec![0u64; (SHM_HEADER_SIZE + 4 * 4 * 4) / 8];
+        let ptr = backing.as_mut_ptr().cast::<u8>();
+        let size = backing.len() * 8;
+
+        let hdr_even = make_header(
+            SHM_MAGIC,
+            SHM_VERSION,
+            4,
+            4,
+            1,
+            16,
+            2,
+            100,
+            FLAG_HUB_READY | FLAG_HIJACK_INPUT | FLAG_SEQLOCK,
+        );
+        unsafe {
+            std::ptr::copy_nonoverlapping(hdr_even.as_ptr(), ptr, SHM_HEADER_SIZE);
+            std::ptr::write_bytes(ptr.add(SHM_HEADER_SIZE), 0xAB, 4 * 4 * 4);
+        }
+
+        let mut state = PhoneStreamState::default();
+        state.shm = Some(ShmMapping { handle: std::ptr::null_mut(), ptr, size });
+        let cfg = Config { enabled: true, mode: StreamMode::Shm, ..Config::default() };
+
+        // First stable even frame loads into `cached`.
+        assert!(state.poll_shm(&cfg, 100));
+        assert_eq!(state.cached.as_ref().unwrap().pixels, vec![0xAB; 4 * 4 * 4]);
+
+        // Writer marks odd sequence (3) and begins mutating pixels: reader must skip copy & keep 0xAB.
+        unsafe {
+            (&*ptr.add(24).cast::<AtomicU64>()).store(3, Ordering::Release);
+            std::ptr::write_bytes(ptr.add(SHM_HEADER_SIZE), 0x11, 32);
+        }
+        assert!(state.poll_shm(&cfg, 120));
+        assert_eq!(state.cached.as_ref().unwrap().pixels, vec![0xAB; 4 * 4 * 4]);
+
+        // Writer finishes frame 4: reader atomically swaps in the new frame.
+        unsafe {
+            std::ptr::write_bytes(ptr.add(SHM_HEADER_SIZE), 0xCD, 4 * 4 * 4);
+            (&*ptr.add(24).cast::<AtomicU64>()).store(4, Ordering::Release);
+        }
+        assert!(state.poll_shm(&cfg, 140));
+        assert_eq!(state.cached.as_ref().unwrap().pixels, vec![0xCD; 4 * 4 * 4]);
+
+        // Avoid UnmapViewOfFile/CloseHandle on stack-backed test pointer.
+        std::mem::forget(state.shm.take());
     }
 }
