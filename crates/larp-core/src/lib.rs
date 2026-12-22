@@ -55,7 +55,7 @@ pub fn set_phone_input_hijack(active: bool, lease_ms: u64) {
 }
 
 /// Grants a short pre-emptive hijack lease on the 0th frame of the Phone Hub enter key
-/// (`RB` / `E`) so that pressing enter never leaks into the game before the first SHM frame arrives.
+/// (`R3` / `H`) so that pressing enter never leaks into the game before the first SHM frame arrives.
 pub fn set_phone_enter_preempt(lease_ms: u64) {
     let until = if lease_ms > 0 { phone_hijack_now_ms().saturating_add(lease_ms) } else { 0 };
     PHONE_ENTER_PREEMPT_UNTIL_MS.store(until, std::sync::atomic::Ordering::Relaxed);
